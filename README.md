@@ -2,8 +2,11 @@
 
 Current release: 1.0.3
 
-`dvd-ingester` is a Muster example repo for a Raspberry Pi OS or Debian box with
-a USB optical drive and a mounted media destination.
+`dvd-ingester` turns a Raspberry Pi OS or Debian box with a USB optical drive
+and a mounted media destination into a small, inspectable DVD ingest appliance.
+It is meant to run unattended at the edge: insert a disc, let systemd own the
+bounded rip job, stage completed output locally, then publish finished titles to
+cold storage with an atomic handoff.
 
 It implements the Muster Pattern Library
 `T2R4.device-triggered-conveyor` pattern: a device event triggers one bounded
@@ -12,6 +15,38 @@ local work, and hands completed output to a timer-driven hot/cold conveyor.
 In this implementation, udev only asks systemd to start the bounded service.
 It also implements `T2R6.home-assistant-mqtt-bridge` as an optional local
 Home Assistant MQTT discovery, telemetry, and scoped-control bridge.
+
+![Home Assistant MQTT device page for dvd-ingester](docs/assets/home-assistant-mqtt-device.png)
+
+The Home Assistant device view is the operator surface for the appliance. The
+MQTT bridge publishes an enabled switch, a restart button, extraction and
+conveyance status, disk state, local and NAS capacity, folder counts, version,
+and diagnostic health. The activity feed makes state transitions visible, so a
+failed publish, missing drive, full hot cache, or recovered bridge is visible
+without SSHing into the host first.
+
+## What You Get
+
+- A udev-to-systemd flow where hardware events request work but never run long
+  jobs inside udev.
+- A hot/cold conveyor that proves the destination, waits for local capacity, and
+  uses `.incoming-*` directories before final atomic publication.
+- JSON state files under `STATE_DIR` for doctor checks, Home Assistant, and
+  post-failure inspection.
+- Optional Home Assistant MQTT discovery with retained state, bounded controls,
+  and folder-count attributes for dashboards and automations.
+- Idempotent install, update, rollback, uninstall, package, and test paths.
+
+## Requirements
+
+- Raspberry Pi OS or Debian with systemd and udev.
+- A USB optical drive that appears as `/dev/sr0` or another stable block device.
+- A mounted destination such as a NAS share at `DEST_DIR`.
+- Enough local hot-cache space for at least one disc-sized handoff.
+- A ripper command: either install `dvdbackup` or `makemkvcon`, or set a custom
+  `RIP_COMMAND`.
+- Optional: Home Assistant with MQTT enabled and `mosquitto_pub` available on
+  the ingester host.
 
 ## Architecture
 
@@ -96,12 +131,41 @@ The installer also creates `/etc/dvd-ingester/dvd-ingester.mqtt.env` with mode
 | `MQTT_PUBLISH_TIMEOUT_SECONDS` | `5` | Per-message MQTT publish timeout when `timeout(1)` is available |
 | `HA_DISCOVERY_PREFIX` | `homeassistant` | Home Assistant discovery prefix |
 | `HA_TOPIC_PREFIX` | `muster/dvd-ingester` | State and command topic prefix |
+| `HA_NODE_ID` | `dvd_ingester` | Stable Home Assistant MQTT node identifier |
+| `HA_DEVICE_NAME` | `dvd-ingester` | Device name shown in Home Assistant |
+| `DISC_DEVICE` | `/dev/sr0` | Optical device probed for disk state |
+| `HA_FOLDER_INDEX_LIMIT` | `50` | Maximum folder names attached to folder-count sensors |
 
 When MQTT is disabled or no broker tools are installed, the bridge still writes
 mockable payloads under `STATE_DIR/ha-mqtt-outbox`.
 When `HA_MQTT_ENABLE=1`, `mosquitto_pub` must be installed and able to reach the
 configured broker. Publish failures make `dvd-ingester-ha-mqtt.service` fail so
 the journal shows a real delivery problem instead of a false success.
+
+## First Run
+
+1. Install the package or run the installer from a checkout.
+2. Edit `/etc/dvd-ingester/dvd-ingester.env` so `DEST_DIR` points at mounted
+   cold storage and `HOT_DIR` points at local storage with enough free space.
+3. Leave `ALLOW_UNMOUNTED_DEST=0` unless the destination is deliberately local;
+   this prevents a missing NAS mount from silently filling the root disk.
+4. Run `/opt/dvd-ingester/current/bin/doctor.sh` before inserting the first disc.
+5. Insert a disc and watch the rip/publish journals:
+
+   ```sh
+   journalctl -u 'dvd-rip@*' -u dvd-publish-one.service -f
+   ```
+
+To enable Home Assistant:
+
+1. Install `mosquitto-clients` or otherwise provide `mosquitto_pub`.
+2. Edit `/etc/dvd-ingester/dvd-ingester.mqtt.env`, set `HA_MQTT_ENABLE=1`, and
+   configure `MQTT_HOST`, `MQTT_PORT`, and credentials if needed.
+3. Start one bridge refresh with
+   `sudo systemctl start dvd-ingester-ha-mqtt.service`.
+4. In Home Assistant, open the MQTT integration and look for the `dvd-ingester`
+   device. Add the health, extraction, conveyance, disk, and storage entities to
+   the dashboard you use for media operations.
 
 ## systemd Units
 
@@ -199,6 +263,22 @@ operator decisions for this appliance:
 | Version | Reports the installed `dvd-ingester` version as a diagnostic sensor |
 | Restart button | Restarts owned background services without stopping active rip jobs |
 | Enabled switch | Blocks or restores new ingest while leaving the bridge online |
+
+Use the device page as a triage view:
+
+- `healthy` means the last bridge refresh could publish current state and the
+  latest doctor, capacity, and publish states are acceptable.
+- `degraded` means the appliance is still inspectable but needs operator
+  attention, usually because a mount, capacity gate, disk probe, or publish pass
+  is not in the expected state.
+- `failed` means a bounded action failed and left evidence in `STATE_DIR` and
+  the systemd journal.
+- `missing_device` on Disk State means the configured `DISC_DEVICE` does not
+  exist from the bridge's point of view; check USB power, device naming, and
+  udev before debugging the ripper.
+- A non-zero Failed Count is about the latest publish/bridge result, not a
+  permanent total. Use it with the Activity feed and journal to find the exact
+  failing pass.
 
 Folder index entities intentionally keep counts in the sensor state and put
 directory names in `json_attributes_topic` payloads. This keeps Home Assistant
